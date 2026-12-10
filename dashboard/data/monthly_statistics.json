@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-10T14:36:29.086970+00:00",
+  "generated_at": "2026-12-10T14:53:51.870099+00:00",
   "timezone": "Asia/Seoul",
   "source": "ops.pipeline_run",
   "method": "latest_non_overlapping_successful_scopes_per_month",
@@ -12,20 +12,20 @@
       "coverage_complete": true,
       "covered_sgg_count": 269,
       "expected_sgg_count": 269,
-      "observation_start": "2026-12-09T11:59:22.500842+00:00",
-      "generated_at": "2026-12-10T14:34:44.700698+00:00",
+      "observation_start": "2026-12-09T12:20:21.463727+00:00",
+      "generated_at": "2026-12-10T14:52:16.031454+00:00",
       "source_run_ids": [
+        "c9c4b714-8836-46a1-b272-0974e4f75dff",
         "f466a9a3-b6af-460d-886b-c37aa1fcb5f4",
         "21e6bfea-9029-47c2-a9d2-3abf362256f7",
         "0cb870fc-7dcb-4c4d-97ec-250e0c6e9ded",
         "3f92d0b5-1f7c-485e-bf53-c7e0d3f37602",
-        "75c10f6a-3c50-43eb-b144-01c29b6ce04d",
-        "fc448d32-be84-42ab-9ce9-2b092d3624e7"
+        "75c10f6a-3c50-43eb-b144-01c29b6ce04d"
       ],
       "fetched_count": 20538,
-      "polygon_count": 15562,
+      "polygon_count": 15563,
       "facility_point_count": 20538,
-      "successful_runs": 50,
+      "successful_runs": 51,
       "failed_runs": 0,
       "running_runs": 0
     },
