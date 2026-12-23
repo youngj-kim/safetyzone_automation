@@ -12,9 +12,11 @@ on:
     paths:
       - "dashboard/**"
       - ".github/workflows/pages.yml"
+      - "scripts/export_monitor_attempts.py"
 
 permissions:
   contents: read
+  actions: read
   pages: write
   id-token: write
 
@@ -45,6 +47,12 @@ jobs:
           KAKAO_JS_KEY: ${{ secrets.KAKAO_JS_KEY }}
         run: |
           node -e "const fs=require('fs'); const config={kakaoJavascriptKey:process.env.KAKAO_JS_KEY||''}; fs.writeFileSync('dashboard/config.js', 'window.SAFETYZONE_CONFIG = ' + JSON.stringify(config) + ';\n');"
+
+      # Independent of PostGIS: publish safe Actions metadata even if both DB steps fail.
+      - name: Export scheduled monitor status
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 scripts/export_monitor_attempts.py --output dashboard/data/monitor_attempts.json
 
       - name: Upload dashboard artifact
         uses: actions/upload-pages-artifact@v3

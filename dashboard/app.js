@@ -112,8 +112,8 @@ const I18N = {
     panelClose: "현황판 접기",
     roadview: "로드뷰",
     roadviewHint: "보호구역을 선택하면 로드뷰를 확인할 수 있습니다.",
-    latestRun: "최근 실행",
-    noRuns: "실행 이력이 없습니다",
+    latestRun: "최근 성공 수집 (DB 기록)",
+    noRuns: "성공 수집 기록이 없습니다",
     countSuffix: "건",
     collected: "수집",
     polygonChanged: "Polygon 변경",
@@ -161,8 +161,8 @@ const I18N = {
     panelClose: "Collapse Panel",
     roadview: "Roadview",
     roadviewHint: "Select a safety zone to inspect Roadview imagery.",
-    latestRun: "Latest Run",
-    noRuns: "No monitoring runs",
+    latestRun: "Last successful collection (DB record)",
+    noRuns: "No successful collection recorded",
     countSuffix: "",
     collected: "Fetched",
     polygonChanged: "Polygon Changes",
@@ -1886,10 +1886,10 @@ function renderOverview(overview) {
   );
 
   const recentRuns = overview.recent_runs || [];
-  const latest = recentRuns[0];
+  const latest = recentRuns.find((run) => run.status === "SUCCESS");
   document.getElementById("last-updated").textContent = latest
-    ? `최근 실행 ${formatDate(latest.finished_at || latest.started_at)}`
-    : "실행 이력이 없습니다";
+    ? `최근 성공 수집 (DB 기록) ${formatDate(latest.finished_at || latest.started_at)}`
+    : "성공 수집 기록이 없습니다";
   document.getElementById("run-total").textContent = `${numberText(recentRuns.length)}건`;
 
   const runList = document.getElementById("run-list");
@@ -1944,7 +1944,7 @@ function renderOverview(overview) {
   );
 
   const recentRuns = overview.recent_runs || [];
-  const latest = recentRuns[0];
+  const latest = recentRuns.find((run) => run.status === "SUCCESS");
   document.getElementById("last-updated").textContent = latest
     ? `${t("latestRun")} ${formatDate(latest.finished_at || latest.started_at)}`
     : t("noRuns");
