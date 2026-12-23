@@ -188,3 +188,18 @@ After the first manual runs are stable, register the same script with Windows Ta
 ```
 
 The archive target must be a separate local DB such as `safetyzone_archive`, configured with `MONTHLY_ARCHIVE_DATABASE_URL`. The monthly schedule is fixed to the 28th day of each month at 11:00 KST. See `docs/monthly_archive_runbook.md`.
+
+### GitHub Actions 독립 상태 표시
+
+DB 연결 점검과 이력 export가 모두 실패해도 Pages 배포는 기존 성공 지도 데이터를
+그대로 유지한다. Pages 빌드 시 GitHub Actions 읽기 권한으로 최근 예약 실행 최대 6회의
+결과와 알려진 실패 단계만 `dashboard/data/monitor_attempts.json`에 생성한다.
+DB 기록의 최근 성공 수집 시각과 별도로 표시하며, 원본 오류나 접속 정보는 포함하지 않는다.
+실행 범위는 GitHub 예약 실행 결과이고, 6개 청크 또는 전국 갱신 완료를 뜻하지 않는다.
+수동 알림 테스트는 제외된다. 조회 실패나 36시간 이상 이전 정보는 확인 불가/오래됨으로 표시한다.
+DB audit는 일시 장애에 한해 최대 두 번 실행하고, 계속 실패하면 수집하지 않는다.
+
+Supabase 접속 타임아웃/거부가 지속되면 먼저 프로젝트 상태와 저장공간을 확인하고,
+SQL Editor에서 읽기 전용 `select 1;`을 실행해 프로젝트 자체가 접속 가능한지 확인한다.
+그 후 GitHub runner→pooler 경로를 점검한다. 현재 시점의 재실행은 과거 일자의
+스냅샷을 복구하지 못하므로 DB 복구 후 필요한 청크를 명시하여 실행한다.

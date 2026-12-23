@@ -89,7 +89,13 @@ jobs:
         run: python -m safety_zone_monitor init-ops-db
       - name: Verify operational database
         if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.notification_test == 'true') }}
-        run: python -m safety_zone_monitor audit-ops-db
+        # Allow brief connection interruptions, but keep collection gated by the audit.
+        uses: nick-fields/retry@v3
+        with:
+          timeout_minutes: 2
+          max_attempts: 2
+          retry_wait_seconds: 30
+          command: python -m safety_zone_monitor audit-ops-db
 
       # -------------------------------------------------------------
       # [수정] nick-fields/retry 액션을 도입하여 API 실패 시 자동 재시도
