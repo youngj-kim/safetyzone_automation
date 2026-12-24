@@ -8,7 +8,11 @@ from urllib.error import URLError
 from urllib.request import Request, urlopen
 
 STAGES = {
+    "Select operational database": "database_audit",
     "Verify operational database": "database_audit",
+    "Guard database storage before collection": "storage_guard",
+    "Check database storage after pruning": "storage_guard",
+    "Prune cloud snapshot payloads": "snapshot_prune",
     "Run daily monitor": "collection",
     "Verify safety-zone data quality": "quality",
     "Export dashboard data": "dashboard_export",

@@ -60,7 +60,10 @@ def test_successful_monitor_refreshes_and_triggers_pages() -> None:
     pages = (root / ".github/workflows/pages.yml").read_text(encoding="utf-8")
     assert "fetch-depth: 0" in daily
     assert daily.count("python scripts/push_dashboard.py") == 2
-    assert "full_dashboard_export=false" not in daily
+    assert "full_dashboard_export=true" in daily
+    assert "full_dashboard_export=false" in daily  # Neon intermediate chunks publish history only
+    assert 'github.event.schedule }}" = "40 1 * * *"' in daily
+    assert "update_dashboard_publication.py --fresh-overview" in daily
     assert "workflow_run:" in pages
     assert 'workflows: ["Daily safety-zone monitor"]' in pages
     assert "types: [completed]" in pages

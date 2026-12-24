@@ -619,8 +619,13 @@ class Repository:
                 WHERE schemaname IN ('raw', 'analysis', 'ops')
                 """
             ).fetchone()[0]
+            database_bytes = connection.execute(
+                "SELECT pg_database_size(current_database())"
+            ).fetchone()[0]
             connection.rollback()
         return {
+            "database_bytes": int(database_bytes),
+            "database_mb": round(int(database_bytes) / 1024 / 1024, 2),
             "total_bytes": int(total_bytes),
             "total_mb": round(int(total_bytes) / 1024 / 1024, 2),
             "tables": [
@@ -644,192 +649,154 @@ class Repository:
         baseline_date: str | None = DEFAULT_DASHBOARD_BASELINE_DATE,
         dry_run: bool = False,
     ) -> dict[str, Any]:
-        """Remove raw/snapshot payloads that are not needed for online operations.
+        """Prune duplicate snapshot payloads without losing published change geometry.
 
-        Current tables, change events, pipeline run history, and notification logs are
-        intentionally preserved. Snapshot rows for changed entities are retained so
-        recent dashboard change geometry can still be exported.
+        Keep event-run snapshots, the exact fallback selected by the dashboard for
+        events without their own snapshot, and one representative per current/event
+        polygon geometry hash. Retain the latest current point snapshot for future
+        deletion events. Failed runs are not candidates. Current/event tables are
+        never deleted by this operation.
         """
         if retention_days < 0:
             raise ValueError("retention_days must be zero or greater")
+        # One shared candidate definition for dry-run and real deletion.
+        query_params = (baseline_date, run_id, run_id, run_id, retention_days)
+        ctes = """
+            WITH settings AS (SELECT %s::date AS baseline_date),
+            candidate_runs AS (
+                SELECT pipeline_run_id FROM ops.pipeline_run
+                WHERE status = 'SUCCESS' AND (
+                    (%s::uuid IS NOT NULL AND pipeline_run_id = %s::uuid)
+                    OR (%s::uuid IS NULL
+                        AND finished_at < now() - make_interval(days => %s))
+                )
+            ),
+            zone_events AS (
+                SELECT e.* FROM analysis.zone_change_event e CROSS JOIN settings s
+                WHERE NOT (e.change_type = 'NEW' AND s.baseline_date IS NOT NULL
+                  AND (e.detected_at AT TIME ZONE 'Asia/Seoul')::date <= s.baseline_date)
+            ),
+            point_events AS (
+                SELECT e.* FROM analysis.zone_facility_point_change_event e
+                CROSS JOIN settings s
+                WHERE NOT (e.change_type = 'NEW' AND s.baseline_date IS NOT NULL
+                  AND (e.detected_at AT TIME ZONE 'Asia/Seoul')::date <= s.baseline_date)
+            ),
+            required_hashes AS (
+                SELECT zone_id, geom_hash FROM analysis.zone_current
+                UNION SELECT zone_id, old_geom_hash FROM zone_events
+                UNION SELECT zone_id, new_geom_hash FROM zone_events
+            ),
+            protected_hash_rows AS (
+                SELECT DISTINCT ON (zs.zone_id, zs.geom_hash) zs.run_id, zs.zone_id
+                FROM analysis.zone_snapshot zs JOIN required_hashes h
+                  ON h.zone_id = zs.zone_id AND h.geom_hash = zs.geom_hash
+                ORDER BY zs.zone_id, zs.geom_hash, zs.created_at DESC, zs.run_id DESC
+            ),
+            protected_zone_rows AS (
+                SELECT run_id, zone_id FROM protected_hash_rows
+                UNION
+                SELECT g.run_id, e.zone_id FROM zone_events e
+                JOIN LATERAL (
+                    SELECT zs.run_id FROM analysis.zone_snapshot zs
+                    WHERE zs.zone_id = e.zone_id
+                      AND (zs.run_id = e.run_id OR zs.created_at <= e.detected_at)
+                    ORDER BY (zs.run_id = e.run_id) DESC, zs.created_at DESC, zs.run_id DESC
+                    LIMIT 1
+                ) g ON true
+            ),
+            protected_point_rows AS (
+                SELECT g.run_id, c.facility_id, c.point_ordinal
+                FROM analysis.zone_facility_point_current c
+                JOIN LATERAL (
+                    SELECT ps.run_id FROM analysis.zone_facility_point_snapshot ps
+                    WHERE ps.facility_id = c.facility_id
+                      AND ps.point_ordinal = c.point_ordinal
+                      AND ps.point_hash = c.point_hash
+                    ORDER BY ps.created_at DESC, ps.run_id DESC
+                    LIMIT 1
+                ) g ON true
+                UNION
+                SELECT g.run_id, e.facility_id, e.point_ordinal FROM point_events e
+                JOIN LATERAL (
+                    SELECT ps.run_id FROM analysis.zone_facility_point_snapshot ps
+                    WHERE ps.facility_id = e.facility_id
+                      AND ps.point_ordinal = e.point_ordinal
+                      AND (ps.run_id = e.run_id OR ps.created_at <= e.detected_at)
+                    ORDER BY (ps.run_id = e.run_id) DESC, ps.created_at DESC, ps.run_id DESC
+                    LIMIT 1
+                ) g ON true
+            ),
+            removable_zone_snapshots AS (
+                SELECT zs.run_id, zs.zone_id FROM analysis.zone_snapshot zs
+                JOIN candidate_runs cr ON cr.pipeline_run_id = zs.run_id
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM protected_zone_rows p
+                    WHERE p.run_id = zs.run_id AND p.zone_id = zs.zone_id
+                )
+            ),
+            removable_point_snapshots AS (
+                SELECT ps.run_id, ps.facility_id, ps.point_ordinal
+                FROM analysis.zone_facility_point_snapshot ps
+                JOIN candidate_runs cr ON cr.pipeline_run_id = ps.run_id
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM protected_point_rows p
+                    WHERE p.run_id = ps.run_id AND p.facility_id = ps.facility_id
+                      AND p.point_ordinal = ps.point_ordinal
+                )
+            )
+        """
         with self._connect() as connection:
-            candidates = connection.execute(
-                """
-                WITH candidate_runs AS (
-                    SELECT pipeline_run_id
-                    FROM ops.pipeline_run
-                    WHERE status = 'SUCCESS'
-                      AND (
-                        (%s::uuid IS NOT NULL AND pipeline_run_id = %s::uuid)
-                        OR (
-                          %s::uuid IS NULL
-                          AND finished_at < now() - make_interval(days => %s)
-                        )
-                      )
-                )
-                SELECT pipeline_run_id::text
-                FROM candidate_runs
-                ORDER BY pipeline_run_id::text
-                """,
-                (run_id, run_id, run_id, retention_days),
-            ).fetchall()
-            candidate_run_ids = tuple(row[0] for row in candidates)
+            if dry_run:
+                connection.execute("SET TRANSACTION READ ONLY")
             count_rows = connection.execute(
-                """
-                WITH candidate_runs AS (
-                    SELECT pipeline_run_id
-                    FROM ops.pipeline_run
-                    WHERE status = 'SUCCESS'
-                      AND (
-                        (%s::uuid IS NOT NULL AND pipeline_run_id = %s::uuid)
-                        OR (
-                          %s::uuid IS NULL
-                          AND finished_at < now() - make_interval(days => %s)
-                        )
-                      )
-                ),
-                removable_zone_snapshots AS (
-                    SELECT zs.run_id, zs.zone_id
-                    FROM analysis.zone_snapshot AS zs
-                    JOIN candidate_runs AS cr ON cr.pipeline_run_id = zs.run_id
-                    WHERE NOT EXISTS (
-                        SELECT 1
-                        FROM analysis.zone_change_event AS e
-                        WHERE e.zone_id = zs.zone_id
-                          AND (
-                            e.run_id = zs.run_id
-                            OR e.old_geom_hash = zs.geom_hash
-                            OR e.new_geom_hash = zs.geom_hash
-                          )
-                          AND NOT (
-                            e.change_type = 'NEW'
-                            AND %s::date IS NOT NULL
-                            AND (e.detected_at AT TIME ZONE 'Asia/Seoul')::date <= %s::date
-                          )
-                    )
-                ),
-                removable_point_snapshots AS (
-                    SELECT ps.run_id, ps.facility_id, ps.point_ordinal
-                    FROM analysis.zone_facility_point_snapshot AS ps
-                    JOIN candidate_runs AS cr ON cr.pipeline_run_id = ps.run_id
-                    WHERE NOT EXISTS (
-                        SELECT 1
-                        FROM analysis.zone_facility_point_change_event AS e
-                        WHERE e.run_id = ps.run_id
-                          AND e.facility_id = ps.facility_id
-                          AND e.point_ordinal = ps.point_ordinal
-                          AND NOT (
-                            e.change_type = 'NEW'
-                            AND %s::date IS NOT NULL
-                            AND (e.detected_at AT TIME ZONE 'Asia/Seoul')::date <= %s::date
-                          )
-                    )
-                )
+                ctes + """
                 SELECT
-                    (SELECT COUNT(*) FROM raw.police_zone_item_snapshot AS raw
-                     JOIN candidate_runs AS cr ON cr.pipeline_run_id = raw.run_id),
+                    (SELECT ARRAY_AGG(pipeline_run_id::text ORDER BY pipeline_run_id::text)
+                     FROM candidate_runs),
+                    (SELECT COUNT(*) FROM raw.police_zone_item_snapshot raw
+                     JOIN candidate_runs cr ON cr.pipeline_run_id = raw.run_id),
                     (SELECT COUNT(*) FROM removable_zone_snapshots),
                     (SELECT COUNT(*) FROM removable_point_snapshots)
                 """,
-                (
-                    run_id,
-                    run_id,
-                    run_id,
-                    retention_days,
-                    baseline_date,
-                    baseline_date,
-                    baseline_date,
-                    baseline_date,
-                ),
+                query_params,
             ).fetchone()
             summary: dict[str, Any] = {
-                "candidate_run_count": len(candidate_run_ids),
-                "candidate_run_ids": candidate_run_ids,
+                "candidate_run_count": len(count_rows[0] or []),
+                "candidate_run_ids": tuple(count_rows[0] or []),
                 "retention_days": retention_days,
                 "baseline_date": baseline_date,
                 "run_id": str(run_id) if run_id else None,
                 "dry_run": dry_run,
-                "raw_items": count_rows[0],
-                "zone_snapshots": count_rows[1],
-                "facility_point_snapshots": count_rows[2],
+                "raw_items": count_rows[1],
+                "zone_snapshots": count_rows[2],
+                "facility_point_snapshots": count_rows[3],
             }
             if dry_run:
                 connection.rollback()
                 return summary
+            # The scheduled runner serializes operations; never prune concurrently with collection.
             delete_counts = connection.execute(
-                """
-                WITH candidate_runs AS (
-                    SELECT pipeline_run_id
-                    FROM ops.pipeline_run
-                    WHERE status = 'SUCCESS'
-                      AND (
-                        (%s::uuid IS NOT NULL AND pipeline_run_id = %s::uuid)
-                        OR (
-                          %s::uuid IS NULL
-                          AND finished_at < now() - make_interval(days => %s)
-                        )
-                      )
-                ),
+                ctes + """,
                 deleted_raw AS (
-                    DELETE FROM raw.police_zone_item_snapshot AS raw
-                    USING candidate_runs AS cr
-                    WHERE raw.run_id = cr.pipeline_run_id
-                    RETURNING 1
+                    DELETE FROM raw.police_zone_item_snapshot raw USING candidate_runs cr
+                    WHERE raw.run_id = cr.pipeline_run_id RETURNING 1
                 ),
-                deleted_zone_snapshots AS (
-                    DELETE FROM analysis.zone_snapshot AS zs
-                    USING candidate_runs AS cr
-                    WHERE zs.run_id = cr.pipeline_run_id
-                      AND NOT EXISTS (
-                        SELECT 1
-                        FROM analysis.zone_change_event AS e
-                        WHERE e.zone_id = zs.zone_id
-                          AND (
-                            e.run_id = zs.run_id
-                            OR e.old_geom_hash = zs.geom_hash
-                            OR e.new_geom_hash = zs.geom_hash
-                          )
-                          AND NOT (
-                            e.change_type = 'NEW'
-                            AND %s::date IS NOT NULL
-                            AND (e.detected_at AT TIME ZONE 'Asia/Seoul')::date <= %s::date
-                          )
-                    )
-                    RETURNING 1
+                deleted_zone AS (
+                    DELETE FROM analysis.zone_snapshot zs USING removable_zone_snapshots r
+                    WHERE zs.run_id = r.run_id AND zs.zone_id = r.zone_id RETURNING 1
                 ),
-                deleted_point_snapshots AS (
-                    DELETE FROM analysis.zone_facility_point_snapshot AS ps
-                    USING candidate_runs AS cr
-                    WHERE ps.run_id = cr.pipeline_run_id
-                      AND NOT EXISTS (
-                        SELECT 1
-                        FROM analysis.zone_facility_point_change_event AS e
-                        WHERE e.run_id = ps.run_id
-                          AND e.facility_id = ps.facility_id
-                          AND e.point_ordinal = ps.point_ordinal
-                          AND NOT (
-                            e.change_type = 'NEW'
-                            AND %s::date IS NOT NULL
-                            AND (e.detected_at AT TIME ZONE 'Asia/Seoul')::date <= %s::date
-                          )
-                    )
-                    RETURNING 1
+                deleted_point AS (
+                    DELETE FROM analysis.zone_facility_point_snapshot ps
+                    USING removable_point_snapshots r
+                    WHERE ps.run_id = r.run_id AND ps.facility_id = r.facility_id
+                      AND ps.point_ordinal = r.point_ordinal RETURNING 1
                 )
-                SELECT
-                    (SELECT COUNT(*) FROM deleted_raw),
-                    (SELECT COUNT(*) FROM deleted_zone_snapshots),
-                    (SELECT COUNT(*) FROM deleted_point_snapshots)
+                SELECT (SELECT COUNT(*) FROM deleted_raw),
+                       (SELECT COUNT(*) FROM deleted_zone),
+                       (SELECT COUNT(*) FROM deleted_point)
                 """,
-                (
-                    run_id,
-                    run_id,
-                    run_id,
-                    retention_days,
-                    baseline_date,
-                    baseline_date,
-                    baseline_date,
-                    baseline_date,
-                ),
+                query_params,
             ).fetchone()
             summary.update(
                 {
@@ -2467,7 +2434,7 @@ class Repository:
                     FROM analysis.zone_snapshot AS zs
                     WHERE zs.zone_id = e.zone_id
                       AND (zs.run_id = e.run_id OR zs.created_at <= e.detected_at)
-                    ORDER BY (zs.run_id = e.run_id) DESC, zs.created_at DESC
+                    ORDER BY (zs.run_id = e.run_id) DESC, zs.created_at DESC, zs.run_id DESC
                     LIMIT 1
                 ) AS g ON true
                 LEFT JOIN LATERAL (
@@ -2483,7 +2450,7 @@ class Repository:
                     FROM analysis.zone_snapshot AS zs
                     WHERE zs.zone_id = e.zone_id
                       AND zs.geom_hash = e.new_geom_hash
-                    ORDER BY (zs.run_id = e.run_id) DESC, zs.created_at DESC
+                    ORDER BY (zs.run_id = e.run_id) DESC, zs.created_at DESC, zs.run_id DESC
                     LIMIT 1
                 ) AS new_g ON true
                 WHERE (
@@ -2597,7 +2564,7 @@ class Repository:
                     WHERE ps.facility_id = e.facility_id
                       AND ps.point_ordinal = e.point_ordinal
                       AND (ps.run_id = e.run_id OR ps.created_at <= e.detected_at)
-                    ORDER BY (ps.run_id = e.run_id) DESC, ps.created_at DESC
+                    ORDER BY (ps.run_id = e.run_id) DESC, ps.created_at DESC, ps.run_id DESC
                     LIMIT 1
                 ) AS g ON true
                 WHERE (
