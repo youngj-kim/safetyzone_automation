@@ -113,6 +113,8 @@ const I18N = {
     roadview: "로드뷰",
     roadviewHint: "보호구역을 선택하면 로드뷰를 확인할 수 있습니다.",
     latestRun: "최근 성공 수집 (DB 기록)",
+    mapDataAsOf: "공개 지도 기준",
+    mapDateUnknown: "공개 지도 기준 시점 미기록",
     noRuns: "성공 수집 기록이 없습니다",
     countSuffix: "건",
     collected: "수집",
@@ -162,6 +164,8 @@ const I18N = {
     roadview: "Roadview",
     roadviewHint: "Select a safety zone to inspect Roadview imagery.",
     latestRun: "Last successful collection (DB record)",
+    mapDataAsOf: "Published map as of",
+    mapDateUnknown: "Published map timestamp not recorded",
     noRuns: "No successful collection recorded",
     countSuffix: "",
     collected: "Fetched",
@@ -1933,6 +1937,12 @@ function renderOverview(overview) {
 
 function renderOverview(overview) {
   window.dashboardOverview = overview;
+  const mapDataAsOf = document.getElementById("map-data-as-of");
+  if (mapDataAsOf) {
+    mapDataAsOf.textContent = overview.map_data_as_of
+      ? `${t("mapDataAsOf")} ${formatDate(overview.map_data_as_of)}`
+      : t("mapDateUnknown");
+  }
   document.getElementById("polygon-count").textContent = numberText(
     overview.current_counts?.polygons,
   );

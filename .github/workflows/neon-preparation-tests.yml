@@ -5,6 +5,11 @@ on:
       - "src/**"
       - "tests/**"
       - "scripts/neon_preflight.py"
+      - "scripts/select_monitor_database.py"
+      - "scripts/update_dashboard_publication.py"
+      - ".github/workflows/daily-monitor.yml"
+      - "dashboard/app.js"
+      - "dashboard/index.html"
       - "scripts/archive_pre_neon_dashboard.py"
       - ".github/workflows/neon-*.yml"
 permissions:

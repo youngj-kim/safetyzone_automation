@@ -42,8 +42,9 @@ PostGIS/시스템 테이블을 포함한 전체 DB 크기를 보고한다. 이 �
 6. 기존 GitHub Pages와 마지막 공개 archive를 보존한 상태에서 폐기 가능한 테스트 DB로
    실제 geometry 변화/삭제 및 월별 집계 테스트를 시행한다. 스냅샷 prune 전후 같은 geometry와
    현재/이벤트 row count가 유지되어야 한다. 원본/현재 DB 백업 생성 및 재복원 테스트 후 진행한다.
-7. 별도 승인 후 production `DATABASE_URL`을 새 Neon direct URL로 교체하고
-   `MAX_DATABASE_MIB=750`, `SNAPSHOT_RETENTION_DAYS=0` 적용. archive 링크 확인 후
+7. 별도 승인 후 신규 production `NEON_PRODUCTION_DATABASE_URL`을 저장하고
+   기존 `DATABASE_URL`을 보존한다. `MONITOR_DB_PROVIDER=neon`에서
+   `MAX_DATABASE_MIB=750`, `SNAPSHOT_RETENTION_DAYS=0` 자동 적용. archive 링크 확인 후
    1개 chunk만 production test, 사용자 확인 후 여섯 예약 실행/Pages 및 알림 검증.
    기존 월별 통계와 새 DB의 통계를 섞어 재구성하지 않는다. 기존 기간은 archive에서 확인 가능하다.
 8. 실제 Neon Console의 size, transfer 및 compute 사용량을 모니터링하고 정기 off-site pg_dump
@@ -61,3 +62,36 @@ PostGIS/시스템 테이블을 포함한 전체 DB 크기를 보고한다. 이 �
   공간과 lock이 필요하므로, 여유가 있는 격리 DB에서 백업 및 복원 검증 후 수동 계획한다.
 - 운영 DB는 750 MiB guard로 수집을 중단하고 알림/상태를 표시한다. 필요하면 더 묵은 이벤트를
   백업으로 이관하는 별도 정책을 승인받는다.
+
+## 2026-12-24 전국 기준선 검증 및 운영 전환 준비
+
+- [격리 실행 #914](https://github.com/youngj-kim/safetyzone_automation/actions/runs/51522366246):
+  269개 코드 조회, 254개에 실제 API 레코드, 15개 0건
+  (41110, 41130, 41170, 41270, 41280, 41460, 41591, 41593, 41595,
+  41597, 43110, 44130, 47110, 48120, 52110). 6개 청크 모두 품질검사 PASS,
+  Polygon 15,575 / Point 20,542 / 운영 DB 150.55 MiB, preview export count 일치.
+  DB 변경 이벤트 및 알림 0건. 이전 공개 집계는 15,574 / 20,545 / 254개.
+  단순 집계 차이는 개별 신규·삭제 또는 이력 복원 판정이 아니다.
+- Neon Free 수동 스냅샷 생성 확인: 2026-12-24 15:22 KST, 만료 없음.
+  Free 플랜은 수동 스냅샷 1개 및 6시간 PITR, 100 CU-hr/월, 5 GB public network transfer/월.
+  Snapshot은 공급자 내부 복구 지점으로 외부 pg_dump를 대체하지 않는다.
+- 6회 매일 수집 및 알림은 유지하되 Neon 모드의 전체 지도 JSON export는 하루 마지막 청크
+  (또는 수동 실행)에서만 실시한다. 다른 청크는 수집 및 월별 이력만 갱신하며,
+  공개 지도 수치 및 기준일은 마지막 전체 export와 일치시킨다.
+  마지막 청크 실패 시 다음 정상 마지막 청크 또는 승인된 수동 실행까지 공개 지도가
+  이전 기준일로 남는다. DB 성공 수집 시각과 공개 지도 기준일을 별도로 표시한다.
+  이는 네트워크 한도 절약을 위한 조치이며 실제 계량값 확인 없이 한도 내라고 단정하지 않는다.
+- 안전한 전환 방식 변경: 기존 Supabase의 encrypted `DATABASE_URL`은 교체·삭제하지 않는다.
+  **별도 승인 후** 같은 Neon direct TLS URL을 새 encrypted `NEON_PRODUCTION_DATABASE_URL`에 저장.
+  main에는 합병 및 배포 승인 후 적용한다. `MONITOR_DB_PROVIDER=neon`으로 실제 사용 DB를 전환하며,
+  `NEON_SCHEDULE_ENABLED` 미설정 상태에서 1개 수동 청크(일반 변경 모드)만 검증한다.
+  Neon에서 필수 750MiB guard와 0일 payload retention은 설정 누락 시에도 강제.
+  Neon secret 미설정/다른 공급자 URL 등 오류 때 연결하지 않으며 Supabase로 fallback 하지 않는다.
+  수동 운영 검증 후에만 `NEON_SCHEDULE_ENABLED=true`로 예약 수집을 활성화한다.
+  `MONITOR_DB_PROVIDER=paused`는 새 모니터 실행을 일시 중지한다.
+  전환 직전 기존 workflow의 실행/대기 작업이 끝났는지 확인한다.
+- 공개 지도 아카이브는 main 배포 이후 기존 월별 기록 및 이전 지도 링크를 직접 검증한다.
+  Neon의 새 공개 지도와 이력을 기존 Supabase 기록에 소급 병합하지 않는다.
+- 초기 1주일 동안 Neon Console에서 PostgreSQL storage·CU-hour·network transfer 실제 추이를
+  매일 확인해 월 한도 소진 가능성을 검토한다. 내부 임계치: storage 750 MiB, CU-hour 80,
+  transfer 4 GB 도달/월말 예상 초과 시 운영 빈도 또는 export 정책을 검토하고 알린다.
