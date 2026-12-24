@@ -74,9 +74,10 @@ def _parser() -> argparse.ArgumentParser:
     subparsers.add_parser(
         "quality-report", help="Read-only quality checks for current safety-zone data"
     )
-    subparsers.add_parser(
-        "storage-report", help="Report table sizes for operational monitoring schemas"
+    storage = subparsers.add_parser(
+        "storage-report", help="Report database and operational table sizes"
     )
+    storage.add_argument("--max-database-mb", type=int, help="Fail at or above this MiB limit")
     subparsers.add_parser(
         "compact-snapshots",
         help="Run VACUUM FULL on raw/snapshot payload tables after pruning",
@@ -252,7 +253,13 @@ def main() -> None:
             raise SystemExit(1)
         return
     if args.command == "storage-report":
-        print(json.dumps(repository.operational_storage_report(), ensure_ascii=False, indent=2))
+        report = repository.operational_storage_report()
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        if args.max_database_mb is not None:
+            if args.max_database_mb <= 0:
+                raise ValueError("Maximum database size must be positive")
+            if report["database_bytes"] >= args.max_database_mb * 1024 * 1024:
+                raise SystemExit("Database storage guard reached; stop and review capacity.")
         return
     if args.command == "compact-snapshots":
         print(json.dumps(repository.compact_snapshot_storage(), ensure_ascii=False, indent=2))

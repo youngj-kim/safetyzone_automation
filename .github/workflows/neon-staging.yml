@@ -1,0 +1,68 @@
+name: Neon staging preflight
+
+on:
+  workflow_dispatch:
+    inputs:
+      initialize:
+        description: Initialize the isolated Neon database
+        required: true
+        type: boolean
+        default: false
+      chunk:
+        description: Optional baseline smoke test (never publish data or notify)
+        required: true
+        type: choice
+        options:
+          - none
+          - "01"
+          - "02"
+          - "03"
+          - "04"
+          - "05"
+          - "06"
+        default: none
+
+permissions:
+  contents: read
+
+concurrency:
+  group: neon-staging-preflight
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      NEON_STAGING_DATABASE_URL: ${{ secrets.NEON_STAGING_DATABASE_URL }}
+      OPEN_API_SERVICE_KEY: ${{ secrets.OPEN_API_SERVICE_KEY }}
+      SAFETYZONE_DB_MODE: cloud
+      API_REQUEST_DELAY_SECONDS: "1.0"
+      INITIALIZE: ${{ inputs.initialize }}
+      CHUNK: ${{ inputs.chunk }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: python -m pip install .
+      - name: Verify isolated Neon target
+        run: |
+          args=()
+          if [ "$INITIALIZE" == "true" ]; then args+=(--initialize); fi
+          python scripts/neon_preflight.py "${args[@]}"
+      - name: Test one baseline chunk without deployment
+        if: ${{ inputs.chunk != 'none' }}
+        run: |
+          case "$CHUNK" in 01|02|03|04|05|06) ;; *) exit 1 ;; esac
+          export DATABASE_URL="$NEON_STAGING_DATABASE_URL"
+          export SGG_CODES_FILE="config/sgg_chunks/nationwide_chunk_$CHUNK.txt"
+          python -m safety_zone_monitor storage-report --max-database-mb 750
+          python -m safety_zone_monitor run --baseline --summary-json /tmp/neon-run-summary.json
+          python -m safety_zone_monitor quality-report
+          python -m safety_zone_monitor export-dashboard --output /tmp/neon-preview --event-limit 500
+          run_id="$(python -c 'import json; print(json.load(open("/tmp/neon-run-summary.json"))["run_id"])')"
+          python -m safety_zone_monitor prune-snapshots --run-id "$run_id" --dry-run
+          python -m safety_zone_monitor prune-snapshots --run-id "$run_id"
+          python -m safety_zone_monitor prune-snapshots --retention-days 0
+          python -m safety_zone_monitor storage-report --max-database-mb 750

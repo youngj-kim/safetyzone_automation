@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Safety Zone Monthly Stats</title>
+    <link rel="stylesheet" href="styles.css?v=20261017-monthly" />
+  </head>
+  <body class="monthly-page">
+    <main class="monthly-shell">
+      <div style="padding:12px;background:#fff4cc;color:#201000;">기존 Supabase 공개 데이터 아카이브 · 과거 기록이며 실시간 수집 상태가 아닙니다. <a href="../../">현재 대시보드</a></div><header class="monthly-header">
+        <div>
+          <p class="eyebrow">Safety Zone Monitor</p>
+          <h1>월별 보호구역 통계</h1>
+          <p id="monthly-updated" class="muted">월별 통계를 불러오는 중</p>
+        </div>
+        <a class="dashboard-link" href="./">대시보드</a>
+      </header>
+
+      <section class="monthly-metrics" aria-label="월별 통계 요약">
+        <article class="metric">
+          <span class="metric-label">집계 월</span>
+          <strong id="archive-month-count">0</strong>
+        </article>
+        <article class="metric">
+          <span class="metric-label">최근 Polygon</span>
+          <strong id="latest-polygon-count">0</strong>
+        </article>
+        <article class="metric">
+          <span class="metric-label">최근 Point</span>
+          <strong id="latest-point-count">0</strong>
+        </article>
+        <article class="metric">
+          <span class="metric-label">최근 원본 수집</span>
+          <strong id="latest-fetched-count">0</strong>
+        </article>
+      </section>
+
+      <section class="monthly-card" aria-label="월별 추이">
+        <div class="monthly-card-header">
+          <h2>월별 추이</h2>
+          <select id="monthly-metric">
+            <option value="polygon_count">Polygon</option>
+            <option value="facility_point_count">Point</option>
+            <option value="fetched_count">원본 수집</option>
+          </select>
+        </div>
+        <div id="monthly-chart" class="monthly-chart"></div>
+      </section>
+
+      <section class="monthly-card" aria-label="월별 상세">
+        <div class="monthly-card-header">
+          <h2>월별 수집 이력 재집계</h2>
+          <span id="monthly-row-count" class="muted">0건</span>
+        </div>
+        <div class="monthly-table-wrap">
+          <table class="monthly-table">
+            <thead>
+              <tr>
+                <th>월</th>
+                <th>실제 수집 기간 (KST)</th>
+                <th>원본</th>
+                <th>Polygon</th>
+                <th>Point</th>
+                <th>수집 성공 / 실패</th>
+                <th>시군구 범위</th>
+                <th>상태</th>
+              </tr>
+            </thead>
+            <tbody id="monthly-table-body"></tbody>
+          </table>
+        </div>
+        <p class="muted">
+          운영 DB에 남아 있는 월별 마지막 성공 청크를 중복 없이 조합한 통계입니다.
+          월말에 동시에 수집한 원본 스냅샷이나 백업 완료 건수가 아닙니다.
+          수집 실패가 있으면 일부 청크의 기준일이 월말보다 이를 수 있습니다.
+          진행 중인 월은 현재까지의 월중 집계입니다.
+          <a href="data/monthly_statistics.json">집계 근거 JSON</a>
+        </p>
+        <p id="monthly-empty" class="monthly-empty" hidden>
+          아직 공개된 월별 수집 통계가 없습니다.
+        </p>
+      </section>
+    </main>
+    <script src="monthly.js?v=20261017-rebuilt"></script>
+  </body>
+</html>

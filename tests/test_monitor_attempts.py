@@ -77,3 +77,12 @@ def test_pages_workflow_exports_without_db():
     assert "scripts/export_monitor_attempts.py" in pages
     assert pages.index("Export scheduled monitor status") < pages.index("Upload dashboard artifact")
     assert "DATABASE_URL" not in pages
+
+
+def test_storage_guard_and_prune_stages_are_visible():
+    jobs = [{"steps": [
+        {"name": "Guard database storage before collection", "conclusion": "failure"},
+        {"name": "Check database storage after pruning", "conclusion": "failure"},
+        {"name": "Prune cloud snapshot payloads", "conclusion": "failure"},
+    ]}]
+    assert mod.failed_stages(jobs) == ["storage_guard", "snapshot_prune"]
