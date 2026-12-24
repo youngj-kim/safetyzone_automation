@@ -1,121 +1,88 @@
 name: Daily safety-zone monitor
-# Manual isolated Neon baseline only; never schedule, publish, or notify.
+# Temporary isolated restore drill. Never publish, collect, notify, or access old production.
 on:
   workflow_dispatch:
-    inputs:
-      sgg_codes_file:
-        description: Start chunk (01 through 06; continues through 06)
-        required: true
-        default: "01"
-        type: choice
-        options: ["01", "02", "03", "04", "05", "06"]
 permissions:
   contents: read
 concurrency:
   group: neon-isolated-smoke-20261224
   cancel-in-progress: false
 jobs:
-  neon_baseline:
+  restore_drill:
     if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/test/neon-staging-20261224' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgis/postgis:18-3.6
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: test_password
+          POSTGRES_DB: safetyzone_restore
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d safetyzone_restore"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     env:
       NEON_STAGING_DATABASE_URL: ${{ secrets.NEON_STAGING_DATABASE_URL }}
-      OPEN_API_SERVICE_KEY: ${{ secrets.OPEN_API_SERVICE_KEY }}
+      RESTORE_DATABASE_URL: postgresql://postgres:test_password@127.0.0.1:5432/safetyzone_restore
+      POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
       SAFETYZONE_DB_MODE: cloud
-      API_REQUEST_DELAY_SECONDS: "1.0"
-      START_CHUNK: ${{ inputs.sgg_codes_file }}
+      SGG_CODES_FILE: config/sgg_codes_nationwide.txt
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
       - run: python -m pip install .
-      - name: Verify isolated Neon and nationwide chunk coverage
+      - name: Audit the isolated Neon source and capture counts
         run: |
-          python scripts/neon_preflight.py
-          python - <<'PY'
-          from pathlib import Path
-          expected = Path("config/sgg_codes_nationwide.txt").read_text().split()
-          chunks = [Path(f"config/sgg_chunks/nationwide_chunk_{n:02}.txt").read_text().split() for n in range(1,7)]
-          all_codes = [code for chunk in chunks for code in chunk]
-          assert len(all_codes) == len(set(all_codes)) == 269
-          assert set(all_codes) == set(expected)
-          print("CHUNK_COVERAGE", [len(chunk) for chunk in chunks], "distinct", len(set(all_codes)))
-          PY
-      - name: Sequential baseline, quality and storage checks
+          python scripts/neon_preflight.py --report /tmp/neon-source-audit.json
+      - name: Dump operational schemas read-only and restore only to disposable PostGIS
         run: |
           set -euo pipefail
-          case "$START_CHUNK" in 01|02|03|04|05|06) ;; *) exit 1 ;; esac
-          export DATABASE_URL="$NEON_STAGING_DATABASE_URL"
-          unset SGG_CODES
-          mkdir -p /tmp/neon-reports
-          for chunk in 01 02 03 04 05 06; do
-            [[ "$chunk" < "$START_CHUNK" ]] && continue
-            echo "::group::Baseline chunk $chunk"
-            export SGG_CODES_FILE="config/sgg_chunks/nationwide_chunk_$chunk.txt"
-            python -m safety_zone_monitor storage-report --max-database-mb 750 > "/tmp/neon-reports/storage-start-$chunk.json"
-            python -m safety_zone_monitor run --baseline --summary-json "/tmp/neon-reports/run-$chunk.json"
-            python -m safety_zone_monitor quality-report > "/tmp/neon-reports/quality-$chunk.json"
-            python -m safety_zone_monitor storage-report --max-database-mb 750 > "/tmp/neon-reports/storage-peak-$chunk.json"
-            run_id="$(python -c 'import json,sys; print(json.load(open(sys.argv[1]))["run_id"])' "/tmp/neon-reports/run-$chunk.json")"
-            python -m safety_zone_monitor prune-snapshots --run-id "$run_id" --dry-run > "/tmp/neon-reports/prune-dry-$chunk.json"
-            python -m safety_zone_monitor prune-snapshots --run-id "$run_id" > "/tmp/neon-reports/prune-$chunk.json"
-            python -m safety_zone_monitor prune-snapshots --retention-days 0 > "/tmp/neon-reports/prune-retention-$chunk.json"
-            python -m safety_zone_monitor storage-report --max-database-mb 750 > "/tmp/neon-reports/storage-end-$chunk.json"
-            python - "$chunk" <<'PY'
-          import json, sys
-          from pathlib import Path
-          c = sys.argv[1]
-          def read(name):
-              return json.loads(Path(f"/tmp/neon-reports/{name}-{c}.json").read_text())
-          r, q = read("run"), read("quality")
-          expected = set(Path(f"config/sgg_chunks/nationwide_chunk_{c}.txt").read_text().split())
-          monitored = set(q["latest_successful_run"]["monitored_sgg_codes"])
-          raw = set(q["latest_raw_sgg_codes"])
-          assert r["run_id"] == q["latest_successful_run"]["run_id"]
-          assert expected == monitored and raw <= expected and q["status"] == "PASS"
-          print("CHUNK_RESULT", json.dumps({"chunk": c, "expected": len(expected), "raw_codes": len(raw), "no_raw": sorted(expected-raw), "fetched": r["fetched_count"], "polygons": r["polygon_count"], "points": r["facility_point_count"], "current_counts": q["current_counts"], "quality": q["status"], "critical": q["critical_checks"], "peak_mib": read("storage-peak")["database_mb"], "end_mib": read("storage-end")["database_mb"]}))
-          PY
-            echo "::endgroup::"
-          done
-      - name: Final nationwide read-only audit and preview export
+          umask 077
+          dump="$RUNNER_TEMP/neon-ops.dump"
+          trap 'rm -f "$dump"' EXIT
+          docker exec -e NEON_STAGING_DATABASE_URL "$POSTGRES_CONTAINER" sh -c 'pg_dump --dbname="$NEON_STAGING_DATABASE_URL" --format=custom --no-owner --no-acl --schema=raw --schema=analysis --schema=ops' > "$dump"
+          test -s "$dump"
+          echo "OPERATIONAL_DUMP_BYTES $(stat -c%s "$dump")"
+          docker exec -i "$POSTGRES_CONTAINER" pg_restore --exit-on-error --no-owner --no-acl -U postgres -d safetyzone_restore < "$dump"
+      - name: Verify restored row counts, geometry, monthly rollup and export
         run: |
           set -euo pipefail
-          export DATABASE_URL="$NEON_STAGING_DATABASE_URL"
-          unset SGG_CODES
-          export SGG_CODES_FILE=config/sgg_codes_nationwide.txt
-          python -m safety_zone_monitor audit-ops-db > /tmp/neon-reports/final-audit.json
-          python -m safety_zone_monitor storage-report --max-database-mb 750 > /tmp/neon-reports/final-storage.json
-          python -m safety_zone_monitor quality-report > /tmp/neon-reports/final-quality.json
-          python -m safety_zone_monitor export-dashboard --output /tmp/neon-preview --event-limit 500
+          export DATABASE_URL="$RESTORE_DATABASE_URL"
+          python -m safety_zone_monitor audit-ops-db
+          python -m safety_zone_monitor quality-report > /tmp/neon-restore-quality.json
+          python -m safety_zone_monitor export-dashboard --output /tmp/neon-restored-preview --event-limit 500
+          python scripts/export_monthly_statistics.py --output /tmp/neon-restored-preview/monthly_statistics.json
           python - <<'PY'
-          import json, os
+          import json, os, hashlib
           from pathlib import Path
           from safety_zone_monitor.db import Repository
-          import psycopg
-          expected = set(Path("config/sgg_codes_nationwide.txt").read_text().split())
-          with psycopg.connect(os.environ["DATABASE_URL"], connect_timeout=15) as conn:
-              conn.execute("SET TRANSACTION READ ONLY")
-              rows = conn.execute("SELECT monitored_sgg_codes FROM ops.pipeline_run WHERE status='SUCCESS'").fetchall()
-              monitored = {str(code) for (codes,) in rows for code in codes}
-          counts = Repository(os.environ["DATABASE_URL"]).operational_table_counts()
-          quality = json.loads(Path("/tmp/neon-reports/final-quality.json").read_text())
-          size = json.loads(Path("/tmp/neon-reports/final-storage.json").read_text())
-          assert monitored == expected
+          source = json.loads(Path("/tmp/neon-source-audit.json").read_text())
+          restored = Repository(os.environ["DATABASE_URL"]).operational_table_counts()
+          quality = json.loads(Path("/tmp/neon-restore-quality.json").read_text())
+          assert source["table_counts"] == restored
           assert quality["status"] == "PASS"
-          assert counts["analysis.zone_change_event"] == 0 and counts["analysis.zone_facility_point_change_event"] == 0
-          def count_features(folder):
-              return sum(len(json.loads(p.read_text())["features"]) for p in Path("/tmp/neon-preview", folder).glob("*.geojson"))
-          result = {"monitored_distinct": len(monitored), "current_sgg_count": quality["current_sgg_count"], "codes_without_current": sorted(expected-set(quality["current_sgg_codes"])), "counts": quality["current_counts"], "critical": quality["critical_checks"], "warnings": quality["warnings"], "database_mib": size["database_mb"], "export_polygons": count_features("current_zones"), "export_points": count_features("current_points"), "table_counts": counts}
-          Path("/tmp/neon-reports/final-summary.json").write_text(json.dumps(result, indent=2))
-          print("NATIONWIDE_RESULT", json.dumps(result))
+          assert restored["analysis.zone_current"] == 15575
+          assert restored["analysis.zone_facility_point_current"] == 20542
+          assert restored["analysis.zone_change_event"] == 0
+          assert restored["analysis.zone_facility_point_change_event"] == 0
+          assert restored["ops.notification_log"] == 0
+          preview = Path("/tmp/neon-restored-preview")
+          monthly = json.loads((preview / "monthly_statistics.json").read_text())
+          record = monthly["months"][0]
+          assert record["coverage_complete"] and record["covered_sgg_count"] == 269
+          assert record["polygon_count"] == 15575 and record["facility_point_count"] == 20542
+          export = json.loads((preview / "current_index.json").read_text())["totals"]
+          assert export["zones"] == 15575 and export["points"] == 20542
+          archive = Path("dashboard/archive/pre-neon")
+          manifest = json.loads((archive / "manifest.json").read_text())
+          assert all(hashlib.sha256((archive/p).read_bytes()).hexdigest() == h for p,h in manifest["data_files"].items())
+          result = {"restored_counts_match": True, "critical": quality["critical_checks"], "export": export, "monthly_coverage": record["covered_sgg_count"], "monthly_status": record["status"], "archive_files_verified": len(manifest["data_files"])}
+          print("RESTORE_RESULT", json.dumps(result))
           PY
-      - name: Keep only nonsecret verification reports
-        if: ${{ always() }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: neon-baseline-verification
-          path: /tmp/neon-reports/*.json
-          if-no-files-found: ignore
-          retention-days: 3
