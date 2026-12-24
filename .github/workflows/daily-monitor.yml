@@ -48,10 +48,12 @@ jobs:
           umask 077
           dump="$RUNNER_TEMP/neon-ops.dump"
           trap 'rm -f "$dump"' EXIT
-          docker exec -e NEON_STAGING_DATABASE_URL "$POSTGRES_CONTAINER" sh -c 'pg_dump --dbname="$NEON_STAGING_DATABASE_URL" --format=custom --no-owner --no-acl --schema=raw --schema=analysis --schema=ops' > "$dump"
+          docker exec -e NEON_STAGING_DATABASE_URL "$POSTGRES_CONTAINER" sh -c 'pg_dump --dbname="$NEON_STAGING_DATABASE_URL" --data-only --format=custom --no-owner --no-acl --schema=raw --schema=analysis --schema=ops' > "$dump"
           test -s "$dump"
           echo "OPERATIONAL_DUMP_BYTES $(stat -c%s "$dump")"
-          docker exec -i "$POSTGRES_CONTAINER" pg_restore --exit-on-error --no-owner --no-acl -U postgres -d safetyzone_restore < "$dump"
+          # Rebuild portable schemas with repo migrations, avoiding Neon-specific pg_attver metadata.
+          DATABASE_URL="$RESTORE_DATABASE_URL" python -m safety_zone_monitor init-ops-db
+          docker exec -i "$POSTGRES_CONTAINER" pg_restore --data-only --exit-on-error --no-owner --no-acl -U postgres -d safetyzone_restore < "$dump"
       - name: Verify restored row counts, geometry, monthly rollup and export
         run: |
           set -euo pipefail
