@@ -29,7 +29,6 @@ jobs:
     env:
       NEON_STAGING_DATABASE_URL: ${{ secrets.NEON_STAGING_DATABASE_URL }}
       RESTORE_DATABASE_URL: postgresql://postgres:test_password@127.0.0.1:5432/safetyzone_restore
-      POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
       SAFETYZONE_DB_MODE: cloud
       SGG_CODES_FILE: config/sgg_codes_nationwide.txt
     steps:
@@ -42,6 +41,8 @@ jobs:
         run: |
           python scripts/neon_preflight.py --report /tmp/neon-source-audit.json
       - name: Dump operational schemas read-only and restore only to disposable PostGIS
+        env:
+          POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
         run: |
           set -euo pipefail
           umask 077
