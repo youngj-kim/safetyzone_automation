@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-25T08:04:53.605145+00:00",
+  "generated_at": "2026-12-26T05:55:59.944500+00:00",
   "timezone": "Asia/Seoul",
   "source": "ops.pipeline_run",
   "method": "latest_non_overlapping_successful_scopes_per_month",
@@ -7,7 +7,7 @@
   "months": [
     {
       "month": "2026-12",
-      "period_end": "2026-12-25",
+      "period_end": "2026-12-26",
       "status": "MONTH_TO_DATE",
       "coverage_complete": true,
       "covered_sgg_count": 269,
@@ -26,7 +26,7 @@
       "polygon_count": 15576,
       "facility_point_count": 20541,
       "successful_runs": 13,
-      "failed_runs": 9,
+      "failed_runs": 12,
       "running_runs": 0
     }
   ]
