@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-27T07:43:34.148751+00:00",
+  "generated_at": "2026-12-27T07:46:22.472526+00:00",
   "timezone": "Asia/Seoul",
   "source": "ops.pipeline_run",
   "method": "latest_non_overlapping_successful_scopes_per_month",
@@ -13,19 +13,19 @@
       "covered_sgg_count": 269,
       "expected_sgg_count": 269,
       "observation_start": "2026-12-26T07:21:23.091602+00:00",
-      "generated_at": "2026-12-27T06:51:26.052367+00:00",
+      "generated_at": "2026-12-27T07:45:42.761363+00:00",
       "source_run_ids": [
+        "be504add-2fb7-4963-ba07-59352f1f8266",
         "f16d1149-8942-4403-92a7-fa183aab17c4",
         "a40c44dc-ce1e-4d7b-8eac-e7e5f7f97a81",
         "1c90a4df-c395-4a39-a1e4-c9434ba4560e",
         "d5bc9e98-09aa-405b-9abc-1a14aae10393",
-        "09ca8c1d-22c6-4fe1-b25d-011f421379cb",
         "8ce5fc35-f41d-473e-b074-3464252f18af"
       ],
       "fetched_count": 20541,
       "polygon_count": 15576,
       "facility_point_count": 20541,
-      "successful_runs": 22,
+      "successful_runs": 23,
       "failed_runs": 15,
       "running_runs": 0
     }
