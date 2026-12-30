@@ -76,3 +76,50 @@ def test_cloud_pipeline_audits_without_running_migrations(monkeypatch) -> None:
     assert "migrate:True" not in calls
     assert "migrate:False" not in calls
     assert "apply_run" in calls
+
+
+def test_api_failure_after_first_district_never_applies_partial_chunk(monkeypatch) -> None:
+    from safety_zone_monitor.api import ApiError
+
+    calls = []
+
+    class FakeRepository:
+        def __init__(self, database_url):
+            assert database_url == "postgresql://example"
+
+        def audit_operational_contract(self):
+            return {"required_objects": {"ops.pipeline_run": True}}
+
+        def create_run(self, sgg_codes, api_url):
+            assert sgg_codes == ("11110", "11140")
+            return uuid.uuid4()
+
+        def apply_run(self, **kwargs):
+            calls.append("apply_run")
+
+        def mark_failed(self, run_id, exc):
+            calls.append(exc.category)
+
+    class FailedClient:
+        empty_result_sgg_codes = set()
+
+        def __init__(self, **kwargs):
+            pass
+
+        def fetch_all(self, sgg_codes):
+            # Nothing is passed to the repository until the complete chunk succeeds.
+            raise ApiError("ConnectTimeout", category="TIMEOUT", sgg_code="11140", page_no=1)
+
+    monkeypatch.setattr("safety_zone_monitor.pipeline.Repository", FakeRepository)
+    monkeypatch.setattr("safety_zone_monitor.pipeline.SafetyZoneApiClient", FailedClient)
+    settings = Settings(
+        service_key="test-key",
+        database_url="postgresql://example",
+        sgg_codes=("11110", "11140"),
+        db_mode="cloud",
+    )
+    import pytest
+
+    with pytest.raises(ApiError, match="TIMEOUT"):
+        run_pipeline(settings)
+    assert calls == ["TIMEOUT"]

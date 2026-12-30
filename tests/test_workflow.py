@@ -52,3 +52,86 @@ def test_daily_workflow_uses_dispatch_and_quality_gate() -> None:
     assert "config/sgg_chunks/nationwide_chunk_01.txt" in workflow
     assert "config/sgg_chunks/nationwide_chunk_06.txt" in workflow
     assert 'echo "SGG_CODES_FILE=$selected_file" >> "$GITHUB_ENV"' in workflow
+
+
+def test_monitor_has_single_api_retry_owner_and_manual_recovery_gate() -> None:
+    workflow = Path(".github/workflows/daily-monitor.yml").read_text(encoding="utf-8")
+    collect = workflow.split("- name: Run daily monitor", 1)[1].split(
+        "- name: Verify safety-zone data quality", 1
+    )[0]
+    assert "uses: nick-fields/retry" not in collect
+    assert "max_attempts:" not in collect
+    # Only DB audit retains its separate retry, not whole collection.
+    assert workflow.count("uses: nick-fields/retry@v3") == 1
+    assert "recovery_chunk:" in workflow
+    assert "recovery_publish:" in workflow
+    assert (
+        workflow.index("- name: Verify operational database")
+        < workflow.index("- name: Verify failed chunk is recoverable")
+        < workflow.index("- name: Run daily monitor")
+    )
+    assert 'python -m scripts.recover_failed_chunk --chunk "$RECOVERY_CHUNK"' in workflow
+    assert "steps.recovery_gate.outcome != 'failure'" in workflow
+    assert "full_dashboard_export=${{ inputs.recovery_publish" in workflow
+
+
+def test_recovery_workflow_shell_gates_and_scope(tmp_path) -> None:
+    import os
+    import subprocess
+    import textwrap
+
+    workflow = Path(".github/workflows/daily-monitor.yml").read_text(encoding="utf-8")
+
+    def shell_step(name):
+        step = workflow.split(f"- name: {name}\n", 1)[1].split("\n      - name:", 1)[0]
+        return textwrap.dedent(step.split("        run: |\n", 1)[1])
+
+    validate = shell_step("Validate recovery inputs")
+    resolve = shell_step("Resolve SGG codes file")
+    env_file = tmp_path / "github-env"
+    env = {
+        **os.environ,
+        "MONITOR_DB_PROVIDER": "neon",
+        "RECOVERY_CHUNK": "06",
+        "MANUAL_FILE": "",
+        "NOTIFICATION_TEST": "false",
+        "BASELINE_LOAD": "false",
+        "PREPARE_DB": "false",
+        "RECOVERY_PUBLISH": "false",
+        "EVENT_SCHEDULE": "",
+        "GITHUB_ENV": str(env_file),
+        "SGG_CODES_FILE_DEFAULT": "config/sgg_codes_nationwide.txt",
+    }
+    subprocess.run(["bash", "-e", "-c", validate], env=env, check=True)
+    subprocess.run(["bash", "-e", "-c", resolve], env=env, check=True)
+    assert env_file.read_text().splitlines() == [
+        "SGG_CODES=",
+        "SGG_CODES_FILE=config/sgg_chunks/nationwide_chunk_06.txt",
+    ]
+
+    for override in [
+        {"RECOVERY_CHUNK": "bad"},
+        {"MANUAL_FILE": "config/sgg_codes_nationwide.txt"},
+        {"NOTIFICATION_TEST": "true"},
+        {"BASELINE_LOAD": "true"},
+        {"PREPARE_DB": "true"},
+        {"MONITOR_DB_PROVIDER": "supabase"},
+        {"RECOVERY_CHUNK": "none", "RECOVERY_PUBLISH": "true"},
+    ]:
+        rejected = subprocess.run(
+            ["bash", "-e", "-c", validate],
+            env={**env, **override},
+            capture_output=True,
+            check=False,
+        )
+        assert rejected.returncode != 0
+
+    env_file.unlink()
+    subprocess.run(
+        ["bash", "-e", "-c", resolve],
+        env={**env, "RECOVERY_CHUNK": "none", "EVENT_SCHEDULE": "20 1 * * *"},
+        check=True,
+    )
+    assert env_file.read_text().splitlines()[-1] == (
+        "SGG_CODES_FILE=config/sgg_chunks/nationwide_chunk_05.txt"
+    )

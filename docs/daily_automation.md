@@ -93,16 +93,54 @@ GitHub Actions 로그에서 이 유형을 먼저 확인한다.
 
 | 유형 | 의미 | 기본 대응 |
 |---|---|---|
-| `RATE_LIMIT` | 429 또는 공공 API 호출 한도 초과 | 당일 추가 재시도 중단, 다음 날 또는 더 작은 청크로 재실행 |
+| `RATE_LIMIT` | HTTP 429 또는 단기 요청 제한 | 서버 Retry-After 우선, 제한된 재시도 후 중단. 한도 회복 확인 전 재실행 금지 |
+| `QUOTA_EXHAUSTED` | 일일 호출량 소진이 명시된 API 응답 | 자동 재시도 없음. 실제 한도 초기화 후에만 수동 검토 |
 | `AUTH_ERROR` | 인증키 누락, 만료, 잘못된 키, GitHub Secret 미반영 | 공공데이터포털 키와 GitHub Secret `OPEN_API_SERVICE_KEY` 확인 |
 | `EMPTY_RESULT` | 해당 시군구가 0건 응답 | 삭제 판정에서 제외. 반복되면 warning으로 관리 |
 | `MALFORMED_RESPONSE` | JSON 구조, `response/body`, `totalCount` 등 응답 형식 이상 | API 일시 장애인지 확인 후 재실행. 반복되면 파서 보강 |
 | `INCOMPLETE_PAGE` | `totalCount`보다 실제 item 수가 부족한 페이지 응답 | 데이터 반영 중단이 정상. 같은 청크를 나중에 재실행 |
-| `TIMEOUT` | 요청 제한 시간 초과 | API 상태 확인 후 재실행. 반복되면 timeout/청크 크기 조정 |
+| `TIMEOUT` | 연결 또는 수신 제한 시간 초과 | 연결·수신 오류 구분 후 지수 백오프. 연결 실패는 데이터량/DB 문제로 단정하지 않음 |
 | `NETWORK_ERROR` | DNS, 연결 실패, 네트워크 단절 | runner PC 네트워크와 공공 API 접속 확인 |
 | `SERVER_ERROR` | 공공 API 5xx 응답 | API 서버 장애 가능성이 높으므로 시간을 두고 재실행 |
 | `DB_READ_ONLY` | Supabase pooler 또는 DB가 읽기 전용 세션으로 응답 | `DATABASE_URL`이 Session pooler `:5432`인지 확인하고, DB 용량/쓰기 권한을 점검 |
 | `DB_DISK_FULL` | Supabase 임시 디스크 또는 DB 용량 부족 | 전체 dashboard export를 피하고, 무변경/실패 이력은 `overview.json` 경량 export만 사용 |
+
+## Neon 운영: API 재시도 및 실패 청크 복구 (2026-12-30 개선)
+
+최근 발생한 연결 시간 초과는 `apis.data.go.kr` 접속 단계의 ConnectTimeout이었다.
+기존 HTTPAdapter(6회) × 애플리케이션(4회) × workflow 전체 재실행(3회)이 겹쳐
+첫 페이지에서 최대 72번 접속을 시도했다. 원격 API/네트워크의 원인은 별도로 확인해야 하며
+이 수정으로 서버 장애가 사라지는 것은 아니다.
+
+- API 클라이언트 한 곳에서만 재시도한다: 모든 오류 유형 합산 페이지당 최대 4회(최초 1회 + 최대 3회).
+  연결·수신·일시적 네트워크/5xx 오류는 3/6/12초 대기한다.
+  기본 연결 10초, 수신 60초 및 페이지 크기 설정은 유지한다.
+- HTTP 429는 실제 응답으로 분류한다. 기본 최대 2번 추가 요청(60/120초); 기존 repository
+  변수값이 더 커도 상한을 넘지 못한다. Retry-After(초 또는 HTTP 날짜)가 더 길면 우선 적용하되,
+  120초를 넘어가는 요청은 일찍 재호출하지 않고 실패로 남긴다.
+  일일 호출량 소진 응답, 인증 오류, 잘못된 JSON, 불완전 페이지는 재시도하지 않는다.
+- 전체 수집 명령의 Actions 재시도는 제거했다. DB audit의 별도 재시도 2회는 유지한다.
+  10초 연결 시간 초과가 계속되면 한 페이지의 대기 시간 합계는 설정상 약 61초
+  (4×10+3+6+12, 실제 네트워크/프로세스 오버헤드 별도)다.
+- 한 청크의 중간 페이지 실패 시 부분 응답을 DB에 적용하지 않는 기존 안전 조건을 유지한다.
+  정상 0건/미수집/불완전 페이지를 구분하며 실패 청크를 전량 삭제로 해석하지 않는다.
+
+### 실패한 청크만 수동 복구
+
+`Daily safety-zone monitor` → `Run workflow` → main → `recovery_chunk` 01~06 중 실패한 번호.
+일반 `sgg_codes_file`, baseline, migration, 알림 테스트와 함께 선택할 수 없다.
+운영 DB의 최근 실행 기록을 읽어 요청한 청크와 정확히 일치하는 가장 최근 겹치는 실행이
+일시적 API 실패(TIMEOUT/NETWORK_ERROR/SERVER_ERROR)인지 검사하고, 실패 완료 후 최소
+15분을 기다린 뒤에만 재수집한다. 서버 Retry-After가 더 길면 그 시간도 준수한다.
+이미 성공한 청크, 부분/전국 범위 중복, RUNNING, 429/일일 한도, 인증·QC·DB 문제는
+이 복구 모드에서 실행하지 않는다. 기존 429 기록이 NETWORK_ERROR로 잘못 분류된 경우도 차단한다.
+
+기본 `recovery_publish=false`는 기존 공개 지도와 시점을 보존하면서 모니터링 이력만 갱신한다.
+마지막 청크 실패 때문에 당일 지도 export가 안 됐거나 즉시 공개 지도를 갱신해야 할 때만
+`recovery_publish=true`로 명시한다. 품질검증이 통과한 경우에만 전체 export하며,
+Neon 750MiB 저장공간 가드와 snapshot 정리는 기존과 동일하다.
+실패 일자의 원본을 재현하는 것이 아니라 재수집 시점의 현재 데이터를 관측한다.
+자동으로 추가 청크를 요청하거나 기존 6회 schedule을 변경하지 않는다.
 
 ## 실행 순서
 

@@ -4,13 +4,37 @@ import logging
 import math
 import time
 from collections.abc import Mapping
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 import requests
 from requests.adapters import HTTPAdapter
-from urllib3.util.retry import Retry
 
 logger = logging.getLogger(__name__)
+
+# One retry owner: each page has a shared, bounded budget for all retryable failures.
+# Never shorten a server-requested Retry-After just to fit our runner's budget.
+MAX_PAGE_ATTEMPTS = 4
+MAX_RATE_LIMIT_WAIT_SECONDS = 120.0
+
+
+def _retry_after_seconds(value: str | None) -> float | None:
+    if not value:
+        return None
+    try:
+        seconds = float(value)
+        if math.isfinite(seconds) and seconds >= 0:
+            return seconds
+        return None
+    except ValueError:
+        try:
+            retry_at = parsedate_to_datetime(value)
+            if retry_at.tzinfo is None:
+                retry_at = retry_at.replace(tzinfo=UTC)
+            return max(0.0, (retry_at - datetime.now(UTC)).total_seconds())
+        except (ValueError, TypeError, OverflowError):
+            return None
 
 
 class ApiError(RuntimeError):
@@ -21,16 +45,20 @@ class ApiError(RuntimeError):
         category: str = "UNKNOWN",
         sgg_code: str | None = None,
         page_no: int | None = None,
+        retry_after_seconds: float | None = None,
     ) -> None:
         self.message = message
         self.category = category
         self.sgg_code = sgg_code
         self.page_no = page_no
+        self.retry_after_seconds = retry_after_seconds
         context = []
         if sgg_code:
             context.append(f"sgg={sgg_code}")
         if page_no is not None:
             context.append(f"page={page_no}")
+        if retry_after_seconds is not None:
+            message = f"{message}; retry-after={retry_after_seconds:.1f}s"
         prefix = f"[{category}]"
         if context:
             prefix += f"[{', '.join(context)}]"
@@ -43,6 +71,13 @@ def _classify_open_api_error(result_code: str, result_message: str) -> str:
         return "EMPTY_RESULT"
     if any(token in upper for token in ("SERVICE_KEY", "AUTH", "KEY", "인증", "SERVICEKEY")):
         return "AUTH_ERROR"
+    if (
+        result_code in {"22", "ERR_22"}
+        or "LIMITED_NUMBER_OF_SERVICE_REQUESTS_EXCEEDS_ERROR" in upper
+        or "DAILY LIMIT" in upper
+        or "일일 호출" in result_message
+    ):
+        return "QUOTA_EXHAUSTED"
     if any(token in upper for token in ("LIMIT", "LIMITED", "429", "초과", "제한")):
         return "RATE_LIMIT"
     return "OPEN_API_ERROR"
@@ -109,22 +144,22 @@ class SafetyZoneApiClient:
         *,
         base_url: str,
         service_key: str,
-        num_rows: int = 200,  # [수정] 1000 -> 200으로 변경하여 타임아웃 대폭 방지
-        connect_timeout_seconds: float = 10.0,  # [추가] 연결 타임아웃 10초
-        read_timeout_seconds: float = 60.0,     # [추가] 데이터 수신 대기 60초
+        num_rows: int = 200,
+        connect_timeout_seconds: float = 10.0,
+        read_timeout_seconds: float = 60.0,
         timeout_seconds: float | None = None,
-        delay_seconds: float = 0.5,             # [수정] 0.2초 -> 0.5초로 연장
-        rate_limit_max_retries: int = 4,
+        delay_seconds: float = 0.5,
+        rate_limit_max_retries: int = 2,
         rate_limit_retry_seconds: float = 60.0,
-        transient_max_retries: int = 3,         # [추가] 타임아웃/네트워크 오류 자동 재시도 횟수
+        transient_max_retries: int = 3,
         allow_empty_result: bool = False,
         session: requests.Session | None = None,
     ) -> None:
         self.base_url = base_url
         self.service_key = service_key
         self.num_rows = num_rows
-        
-        # timeout_seconds 하위 호환성 유지
+
+        # Keep legacy timeout_seconds behavior.
         if timeout_seconds is not None:
             self.connect_timeout_seconds = min(10.0, timeout_seconds)
             self.read_timeout_seconds = max(timeout_seconds, 60.0)
@@ -133,34 +168,27 @@ class SafetyZoneApiClient:
             self.read_timeout_seconds = read_timeout_seconds
 
         self.delay_seconds = delay_seconds
-        self.rate_limit_max_retries = rate_limit_max_retries
-        self.rate_limit_retry_seconds = rate_limit_retry_seconds
-        self.transient_max_retries = transient_max_retries
+        self.rate_limit_max_retries = max(0, min(rate_limit_max_retries, 2))
+        if not math.isfinite(rate_limit_retry_seconds) or rate_limit_retry_seconds < 0:
+            raise ValueError("Invalid rate-limit retry delay")
+        self.rate_limit_retry_seconds = max(60.0, rate_limit_retry_seconds)
+        self.transient_max_retries = max(0, min(transient_max_retries, MAX_PAGE_ATTEMPTS - 1))
         self.allow_empty_result = allow_empty_result
         self.empty_result_sgg_codes: set[str] = set()
-        
+
         self.session = session or requests.Session()
-        if session is None:
-            # [수정] urllib3 retry 백오프 및 연결 재시도 강화
-            retry = Retry(
-                total=5,
-                connect=5,
-                read=5,
-                status=5,
-                backoff_factor=1.5,
-                status_forcelist=(429, 500, 502, 503, 504),
-                allowed_methods=frozenset({"GET"}),
-                respect_retry_after_header=True,
-            )
-            self.session.mount("https://", HTTPAdapter(max_retries=retry))
+        # Disable urllib3 retries explicitly, including 429/5xx status retries.
+        # Application-level handling sees the actual HTTP response and Retry-After.
+        self.session.mount("https://", HTTPAdapter(max_retries=0))
+        self.session.mount("http://", HTTPAdapter(max_retries=0))
         self.session.headers.update({"User-Agent": "safety-zone-monitor/0.1"})
 
     def _request_page(self, params: dict[str, object]) -> requests.Response:
-        # [수정] connect timeout(10초)과 read timeout(60초)을 튜플로 지정
         return self.session.get(
             self.base_url,
             params=params,
             timeout=(self.connect_timeout_seconds, self.read_timeout_seconds),
+            allow_redirects=False,
         )
 
     def _fetch_page_once(self, sgg_code: str, page_no: int) -> Mapping[str, Any]:
@@ -173,21 +201,39 @@ class SafetyZoneApiClient:
         try:
             response = self._request_page(params)
             response.raise_for_status()
-            payload = response.json()
         except requests.RequestException as exc:
+            response = getattr(exc, "response", None)
+            status = getattr(response, "status_code", None)
+            headers = getattr(response, "headers", {}) or {}
+            detail = f"HTTP {status}" if status is not None else type(exc).__name__
+            if isinstance(exc, requests.ConnectTimeout):
+                detail += f" (connect timeout={self.connect_timeout_seconds}s)"
+            elif isinstance(exc, requests.ReadTimeout):
+                detail += f" (read timeout={self.read_timeout_seconds}s)"
+            # Requests exceptions may contain the service key in the request URL.
             raise ApiError(
-                f"Failed to fetch {sgg_code} page {page_no}: {exc}",
+                f"Failed to fetch {sgg_code} page {page_no}: {detail}",
                 category=_classify_request_exception(exc),
                 sgg_code=sgg_code,
                 page_no=page_no,
-            ) from exc
-        except ValueError as exc:
+                retry_after_seconds=_retry_after_seconds(headers.get("Retry-After")),
+            ) from None
+        if 300 <= response.status_code < 400:
             raise ApiError(
-                f"Failed to parse JSON for {sgg_code} page {page_no}: {exc}",
+                f"Unexpected redirect (HTTP {response.status_code})",
+                category="HTTP_CLIENT_ERROR",
+                sgg_code=sgg_code,
+                page_no=page_no,
+            )
+        try:
+            payload = response.json()
+        except ValueError:
+            raise ApiError(
+                f"Failed to parse JSON for {sgg_code} page {page_no}",
                 category="MALFORMED_RESPONSE",
                 sgg_code=sgg_code,
                 page_no=page_no,
-            ) from exc
+            ) from None
         if not isinstance(payload, Mapping):
             raise ApiError(
                 f"Unexpected response type for {sgg_code} page {page_no}",
@@ -211,53 +257,59 @@ class SafetyZoneApiClient:
                 category=exc.category,
                 sgg_code=sgg_code,
                 page_no=page_no,
-            ) from exc
+                retry_after_seconds=_retry_after_seconds(response.headers.get("Retry-After")),
+            ) from None
 
     def _fetch_page(self, sgg_code: str, page_no: int) -> Mapping[str, Any]:
         rate_limit_attempt = 0
         transient_attempt = 0
-
-        while True:
+        for attempt in range(1, MAX_PAGE_ATTEMPTS + 1):
             try:
                 return self._fetch_page_once(sgg_code, page_no)
             except ApiError as exc:
-                # 1. Rate Limit 처리
+                if attempt >= MAX_PAGE_ATTEMPTS:
+                    raise
+
                 if exc.category == "RATE_LIMIT":
                     if rate_limit_attempt >= self.rate_limit_max_retries:
                         raise
-                    wait_seconds = self.rate_limit_retry_seconds * (rate_limit_attempt + 1)
-                    logger.warning(
-                        "Rate limited while fetching district=%s page=%s; "
-                        "retrying in %.1f seconds (%s/%s)",
-                        sgg_code,
-                        page_no,
-                        wait_seconds,
-                        rate_limit_attempt + 1,
-                        self.rate_limit_max_retries,
-                    )
-                    time.sleep(wait_seconds)
                     rate_limit_attempt += 1
-
-                # 2. [신규 추가] 타임아웃, 네트워크, 서버 에러 자동 백오프 재시도
+                    wait_seconds = max(
+                        self.rate_limit_retry_seconds * rate_limit_attempt,
+                        exc.retry_after_seconds or 0.0,
+                    )
+                    if wait_seconds > MAX_RATE_LIMIT_WAIT_SECONDS:
+                        logger.warning(
+                            "Rate limited district=%s page=%s: requested wait %.1fs "
+                            "exceeds retry budget; defer collection",
+                            sgg_code,
+                            page_no,
+                            wait_seconds,
+                        )
+                        raise
                 elif exc.category in {"TIMEOUT", "NETWORK_ERROR", "SERVER_ERROR"}:
                     if transient_attempt >= self.transient_max_retries:
                         raise
-                    wait_seconds = 3.0 * (2 ** transient_attempt)  # 3초, 6초, 12초 지수 증가
-                    logger.warning(
-                        "Transient error [%s] fetching district=%s page=%s; "
-                        "retrying in %.1f seconds (%s/%s)",
-                        exc.category,
-                        sgg_code,
-                        page_no,
-                        wait_seconds,
-                        transient_attempt + 1,
-                        self.transient_max_retries,
-                    )
-                    time.sleep(wait_seconds)
+                    wait_seconds = max(3.0 * (2**transient_attempt), exc.retry_after_seconds or 0.0)
+                    if wait_seconds > MAX_RATE_LIMIT_WAIT_SECONDS:
+                        raise
                     transient_attempt += 1
-
                 else:
+                    # Invalid data, authentication, explicit daily quota and all other
+                    # non-transient errors are never retried.
                     raise
+
+                logger.warning(
+                    "API %s district=%s page=%s: retrying in %.1fs (attempt %s/%s)",
+                    exc.category,
+                    sgg_code,
+                    page_no,
+                    wait_seconds,
+                    attempt + 1,
+                    MAX_PAGE_ATTEMPTS,
+                )
+                time.sleep(wait_seconds)
+        raise AssertionError("unreachable retry budget")
 
     def fetch_district(self, sgg_code: str) -> list[dict[str, Any]]:
         records: list[dict[str, Any]] = []
