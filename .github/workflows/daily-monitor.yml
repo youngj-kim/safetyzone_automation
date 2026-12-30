@@ -18,6 +18,15 @@ on:
         description: "Optional SGG code file override, e.g. config/sgg_chunks/nationwide_chunk_01.txt"
         required: false
         default: ""
+      recovery_chunk:
+        description: "Only retry an unrecovered transient failure (01-06; no API quota replay)"
+        type: choice
+        options: ["none", "01", "02", "03", "04", "05", "06"]
+        default: "none"
+      recovery_publish:
+        description: "Also export/publish the full map after successful recovery"
+        type: boolean
+        default: false
       baseline_load:
         description: "Load current/snapshot rows without change events or notifications"
         required: false
@@ -46,7 +55,7 @@ jobs:
       SGG_CODES: ${{ vars.SGG_CODES }}
       SGG_CODES_FILE_DEFAULT: ${{ vars.SGG_CODES_FILE || 'config/sgg_codes_nationwide.txt' }}
       API_REQUEST_DELAY_SECONDS: ${{ vars.API_REQUEST_DELAY_SECONDS || '1.0' }}
-      API_RATE_LIMIT_MAX_RETRIES: ${{ vars.API_RATE_LIMIT_MAX_RETRIES || '5' }}
+      API_RATE_LIMIT_MAX_RETRIES: ${{ vars.API_RATE_LIMIT_MAX_RETRIES || '2' }}
       API_RATE_LIMIT_RETRY_SECONDS: ${{ vars.API_RATE_LIMIT_RETRY_SECONDS || '60' }}
       MAX_DATABASE_MIB: ${{ vars.MAX_DATABASE_MIB || '0' }}
       SNAPSHOT_RETENTION_DAYS: ${{ vars.SNAPSHOT_RETENTION_DAYS || '35' }}
@@ -71,6 +80,29 @@ jobs:
           LEGACY_DATABASE_URL: ${{ secrets.DATABASE_URL }}
           NEON_PRODUCTION_DATABASE_URL: ${{ secrets.NEON_PRODUCTION_DATABASE_URL }}
         run: python -m scripts.select_monitor_database
+      - name: Validate recovery inputs
+        id: validate_recovery
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        env:
+          RECOVERY_CHUNK: ${{ inputs.recovery_chunk }}
+          MANUAL_FILE: ${{ inputs.sgg_codes_file }}
+          NOTIFICATION_TEST: ${{ inputs.notification_test }}
+          BASELINE_LOAD: ${{ inputs.baseline_load }}
+          PREPARE_DB: ${{ inputs.prepare_db }}
+          RECOVERY_PUBLISH: ${{ inputs.recovery_publish }}
+        run: |
+          if [ -n "$RECOVERY_CHUNK" ] && [ "$RECOVERY_CHUNK" != "none" ]; then
+            case "$RECOVERY_CHUNK" in 0[1-6]) ;; *) exit 1 ;; esac
+            if [ "$MONITOR_DB_PROVIDER" != "neon" ] || [ -n "$MANUAL_FILE" ] ||
+               [ "$NOTIFICATION_TEST" = "true" ] || [ "$BASELINE_LOAD" = "true" ] ||
+               [ "$PREPARE_DB" = "true" ]; then
+              echo "Recovery requires Neon and an exclusive chunk selection."
+              exit 1
+            fi
+          elif [ "$RECOVERY_PUBLISH" = "true" ]; then
+            echo "recovery_publish requires a recovery_chunk."
+            exit 1
+          fi
       - name: Send notification test
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.notification_test == 'true' }}
         run: python -m safety_zone_monitor test-notification
@@ -79,9 +111,12 @@ jobs:
         env:
           MANUAL_FILE: ${{ github.event_name == 'workflow_dispatch' && inputs.sgg_codes_file || '' }}
           EVENT_SCHEDULE: ${{ github.event.schedule }}
+          RECOVERY_CHUNK: ${{ github.event_name == 'workflow_dispatch' && inputs.recovery_chunk || 'none' }}
         run: |
           manual_file="$MANUAL_FILE"
-          if [ -n "$manual_file" ]; then
+          if [ -n "$RECOVERY_CHUNK" ] && [ "$RECOVERY_CHUNK" != "none" ]; then
+            selected_file="config/sgg_chunks/nationwide_chunk_${RECOVERY_CHUNK}.txt"
+          elif [ -n "$manual_file" ]; then
             selected_file="$manual_file"
           else
             case "$EVENT_SCHEDULE" in
@@ -123,22 +158,24 @@ jobs:
             python -m safety_zone_monitor storage-report --max-database-mb "$MAX_DATABASE_MIB"
           fi
 
-      # -------------------------------------------------------------
-      # [수정] nick-fields/retry 액션을 도입하여 API 실패 시 자동 재시도
-      # -------------------------------------------------------------
+      - name: Verify failed chunk is recoverable
+        id: recovery_gate
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.recovery_chunk != '' && inputs.recovery_chunk != 'none' }}
+        env:
+          RECOVERY_CHUNK: ${{ inputs.recovery_chunk }}
+        run: python -m scripts.recover_failed_chunk --chunk "$RECOVERY_CHUNK"
+
+      # The API client owns bounded retries. Never replay a whole run in this step:
+      # it could duplicate source calls and replay writes after a notification failure.
       - name: Run daily monitor
         if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.notification_test == 'true') }}
-        uses: nick-fields/retry@v3
-        with:
-          timeout_minutes: 15
-          max_attempts: 3
-          retry_wait_seconds: 30
-          command: |
-            baseline_arg=""
-            if [ "${{ inputs.baseline_load }}" = "true" ]; then
-              baseline_arg="--baseline"
-            fi
-            python -m safety_zone_monitor run $baseline_arg --summary-json run_summary.json
+        timeout-minutes: 20
+        run: |
+          baseline_arg=""
+          if [ "${{ inputs.baseline_load }}" = "true" ]; then
+            baseline_arg="--baseline"
+          fi
+          python -m safety_zone_monitor run $baseline_arg --summary-json run_summary.json
 
       - name: Verify safety-zone data quality
         if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.notification_test == 'true') }}
@@ -150,9 +187,12 @@ jobs:
           has_changes="$(python -c "import json; print(str(json.load(open('run_summary.json', encoding='utf-8'))['has_changes']).lower())")"
           echo "has_changes=${has_changes}" >> "$GITHUB_OUTPUT"
           # Neon Free has a monthly egress allowance. Publish one complete map
-          # on the final scheduled chunk; manual runs also publish for recovery.
-          # The other chunks still publish monitoring history and notifications.
-          if [ "$MONITOR_DB_PROVIDER" != "neon" ] || [ "${{ github.event_name }}" = "workflow_dispatch" ] || [ "${{ github.event.schedule }}" = "40 1 * * *" ]; then
+          # on the final scheduled chunk. Ordinary manual runs retain full export.
+          # A guarded recovery publishes history only unless explicitly requested.
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] &&
+             [ -n "${{ inputs.recovery_chunk }}" ] && [ "${{ inputs.recovery_chunk }}" != "none" ]; then
+            echo "full_dashboard_export=${{ inputs.recovery_publish && 'true' || 'false' }}" >> "$GITHUB_OUTPUT"
+          elif [ "$MONITOR_DB_PROVIDER" != "neon" ] || [ "${{ github.event_name }}" = "workflow_dispatch" ] || [ "${{ github.event.schedule }}" = "40 1 * * *" ]; then
             echo "full_dashboard_export=true" >> "$GITHUB_OUTPUT"
           else
             echo "full_dashboard_export=false" >> "$GITHUB_OUTPUT"
@@ -177,7 +217,7 @@ jobs:
           fi
       - name: Export monitoring history
         id: export_monitoring_history
-        if: ${{ always() && steps.database_target.outcome == 'success' && steps.detected_changes.outputs.full_dashboard_export != 'true' && !(github.event_name == 'workflow_dispatch' && inputs.notification_test == 'true') }}
+        if: ${{ always() && steps.database_target.outcome == 'success' && steps.validate_recovery.outcome != 'failure' && steps.recovery_gate.outcome != 'failure' && steps.detected_changes.outputs.full_dashboard_export != 'true' && !(github.event_name == 'workflow_dispatch' && inputs.notification_test == 'true') }}
         run: |
           python -m safety_zone_monitor export-dashboard --output /tmp/monitor-history --overview-only
           python scripts/update_dashboard_publication.py --fresh-overview /tmp/monitor-history/overview.json
